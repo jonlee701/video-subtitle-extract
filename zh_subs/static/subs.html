@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>字幕听写</title>
+  <link rel="stylesheet" href="/common.css" />
+</head>
+<body>
+  <main>
+    <p class="nav">
+      <span class="here">字幕听写</span>
+      <span>·</span>
+      <a href="http://127.0.0.1:8766/">抓取 m3u8（独立窗口）</a>
+    </p>
+    <h1>字幕听写</h1>
+    <p class="lead">只做本地听写。抓视频请用另一个窗口，互不影响。</p>
+    <p class="rule" id="rule">第一步只在本地听写，完成后可下载音频和原文 SRT。第二步把提示发给 Cursor 对话里的我来译。</p>
+
+    <section class="card">
+      <label>视频文件</label>
+      <div class="row">
+        <input id="path" placeholder="选择视频，或把完整路径贴在这里" />
+        <input id="filePick" type="file" accept="video/*,audio/*,.mp4,.mkv,.mov,.avi,.webm,.m4v,.mp3,.wav" hidden />
+        <button id="pick" type="button">选择视频…</button>
+      </div>
+      <div class="row">
+        <div style="flex:1; min-width:180px">
+          <label>源语言</label>
+          <select id="language"></select>
+        </div>
+        <div style="flex:1; min-width:180px">
+          <label>识别模型</label>
+          <select id="model"></select>
+        </div>
+      </div>
+      <div class="row">
+        <button id="run" class="primary" type="button">开始处理</button>
+        <button id="reveal" type="button">打开文件所在文件夹</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>第一步：听写（本地）</h2>
+      <div id="step1status">还没开始。完成后这里会提供下载。</div>
+      <div class="row" style="margin-top:12px">
+        <a class="btn disabled" id="dlAudio" href="/api/download/audio">下载音频 WAV</a>
+        <a class="btn disabled" id="dlSrc" href="/api/download/src-srt">下载原文 SRT</a>
+        <button id="copyText" type="button" disabled>复制原文纯文本</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>第二步：发给 Cursor 翻译</h2>
+      <div class="step2" id="step2status">等第一步完成后，这里会出现一段提示。复制后贴到 Cursor 对话即可。</div>
+      <div class="meta" id="step2meta"></div>
+      <div class="bar"><i id="bar"></i></div>
+      <div class="row">
+        <button id="copyPrompt" type="button" disabled>复制发给 Cursor 的提示</button>
+        <a class="btn disabled" id="dlPrompt" href="/api/download/prompt">下载提示文件</a>
+        <a class="btn disabled" id="dlZh" href="/api/download/zh-srt">下载中文 SRT</a>
+      </div>
+      <pre id="promptBox">提示会显示在这里。</pre>
+      <pre id="preview">原文字幕预览会显示在这里。</pre>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let poller = null;
+    let lastSrcText = "";
+    let lastPrompt = "";
+
+    async function loadOptions() {
+      const res = await fetch("/api/options");
+      const data = await res.json();
+      if (data.rule) $("rule").textContent = data.rule;
+      data.languages.forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        $("language").appendChild(opt);
+      });
+      data.models.forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        if (name === "small") opt.selected = true;
+        $("model").appendChild(opt);
+      });
+    }
+
+    function setEnabled(el, on) {
+      el.classList.toggle("disabled", !on);
+      if ("disabled" in el) el.disabled = !on;
+    }
+
+    function render(data) {
+      $("bar").style.width = Math.round((data.progress || 0) * 100) + "%";
+      const step1Ready = Boolean(data.audio_path && data.src_srt_path);
+      setEnabled($("dlAudio"), step1Ready);
+      setEnabled($("dlSrc"), step1Ready);
+      setEnabled($("copyText"), Boolean(data.src_text));
+      setEnabled($("copyPrompt"), Boolean(data.cursor_prompt));
+      setEnabled($("dlPrompt"), Boolean(data.prompt_path));
+      setEnabled($("dlZh"), Boolean(data.srt_path));
+      lastSrcText = data.src_text || "";
+      lastPrompt = data.cursor_prompt || "";
+
+      if (!data.step) {
+        $("step1status").textContent = data.desc || "还没开始。";
+      } else if (step1Ready) {
+        $("step1status").textContent = "第一步已完成。识别语言：" + (data.detected || "未知") + "。音频和原文 SRT 可以下载。";
+      } else {
+        $("step1status").textContent = data.desc || "第一步进行中…";
+      }
+
+      if (data.cursor_prompt) {
+        $("step2status").textContent = data.desc || "提示已准备好。复制后发给 Cursor 对话里的我。";
+        $("step2meta").textContent = data.prompt_path ? ("提示文件：" + data.prompt_path) : "Cursor 对话";
+        $("promptBox").textContent = data.cursor_prompt;
+      } else if (step1Ready) {
+        $("step2status").textContent = "第一步已完成，正在生成发给 Cursor 的提示…";
+      } else if ((data.step || 0) >= 2) {
+        $("step2status").textContent = data.desc || "第二步准备中…";
+      }
+      if (data.preview) $("preview").textContent = data.preview;
+      if (data.status === "done" || data.status === "error") {
+        $("run").disabled = false;
+        if (data.status === "error") $("step2status").textContent = data.desc;
+      }
+    }
+
+    function pickVideo() {
+      $("step1status").textContent = "请选择视频文件…";
+      $("filePick").click();
+    }
+
+    function uploadPickedFile(file) {
+      $("step1status").textContent = "正在保存到本地：" + file.name;
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/upload");
+      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return;
+        const pct = Math.round((event.loaded / event.total) * 100);
+        $("step1status").textContent = "正在保存 " + pct + "%：" + file.name;
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch (err) { data = {}; }
+        if (xhr.status >= 400 || data.error) {
+          $("step1status").textContent = data.error || "保存失败。也可以把视频完整路径贴到输入框。";
+          return;
+        }
+        if (data.path) {
+          $("path").value = data.path;
+          $("step1status").textContent = "已选择：" + data.path;
+        }
+      };
+      xhr.onerror = () => {
+        $("step1status").textContent = "保存失败。也可以把视频完整路径贴到输入框。";
+      };
+      xhr.send(file);
+    }
+
+    async function startJob() {
+      const path = $("path").value.trim();
+      if (!path) {
+        $("step1status").textContent = "请先选择一个视频。";
+        return;
+      }
+      $("run").disabled = true;
+      $("preview").textContent = "正在处理…";
+      $("step2status").textContent = "等第一步完成。";
+      $("step2meta").textContent = "";
+      $("promptBox").textContent = "提示会显示在这里。";
+      lastPrompt = "";
+      setEnabled($("dlAudio"), false);
+      setEnabled($("dlSrc"), false);
+      setEnabled($("dlZh"), false);
+      setEnabled($("copyPrompt"), false);
+      setEnabled($("dlPrompt"), false);
+      const res = await fetch("/api/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path,
+          language: $("language").value,
+          model: $("model").value,
+        }),
+      });
+      const data = await res.json();
+      if (data.error) {
+        $("run").disabled = false;
+        $("step1status").textContent = data.error;
+        return;
+      }
+      if (poller) clearInterval(poller);
+      poller = setInterval(refreshStatus, 500);
+    }
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      render(data);
+      if (data.status === "done" || data.status === "error") {
+        if (poller) clearInterval(poller);
+      }
+    }
+
+    $("pick").onclick = pickVideo;
+    $("filePick").onchange = (event) => {
+      const file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (file) uploadPickedFile(file);
+    };
+    $("run").onclick = startJob;
+    $("reveal").onclick = async () => { await fetch("/api/reveal", { method: "POST" }); };
+    $("copyText").onclick = async () => {
+      if (!lastSrcText) return;
+      await navigator.clipboard.writeText(lastSrcText);
+      $("step1status").textContent = "原文纯文本已复制。";
+    };
+    $("copyPrompt").onclick = async () => {
+      if (!lastPrompt) return;
+      await navigator.clipboard.writeText(lastPrompt);
+      $("step2status").textContent = "提示已复制。贴到这个 Cursor 对话里，我就会按时间轴译成中文 SRT。";
+    };
+    loadOptions();
+  </script>
+</body>
+</html>

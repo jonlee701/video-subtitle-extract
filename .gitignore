@@ -1,0 +1,12 @@
+.venv/
+models/
+.playwright-browsers/
+__pycache__/
+*.pyc
+.DS_Store
+*.srt
+*.wav
+.cache/
+dist/
+build/
+*.egg-info/
